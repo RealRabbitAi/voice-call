@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.provider.ContactsContract
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -42,6 +43,9 @@ class MainActivity : Activity() {
     private var target: String? = null
     private var contacts: List<Parser.Contact> = emptyList()
     private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var awaitingConfirm = false
+    private var confirmTries = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,7 +56,20 @@ class MainActivity : Activity() {
         setContentView(buildUi())
 
         tts = TextToSpeech(this) { st ->
-            if (st == TextToSpeech.SUCCESS) tts?.setLanguage(Locale.KOREAN)
+            if (st == TextToSpeech.SUCCESS) {
+                tts?.setLanguage(Locale.KOREAN)
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) {}
+                    override fun onDone(id: String?) {
+                        if (id == ASK) runOnUiThread { listenConfirm() }
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(id: String?) {
+                        if (id == ASK) runOnUiThread { listenConfirm() }
+                    }
+                })
+                ttsReady = true
+            }
         }
         askPermissions()
     }
@@ -102,7 +119,7 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             isAllCaps = false
             background = rounded(accent, 32)
-            setOnClickListener { startListening() }
+            setOnClickListener { awaitingConfirm = false; startListening() }
         }
         root.addView(mic, lp(24, dp(150)))
 
@@ -117,7 +134,7 @@ class MainActivity : Activity() {
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             background = rounded(Color.WHITE, 14, Color.parseColor("#F1CFC2"))
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            setOnEditorActionListener { _, _, _ -> handle(input.text.toString()); hideKeyboard(); true }
+            setOnEditorActionListener { _, _, _ -> handle(input.text.toString(), false); hideKeyboard(); true }
         }
         row.addView(input, LinearLayout.LayoutParams(0, dp(56), 1f))
         val find = Button(this).apply {
@@ -126,7 +143,7 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             setTextColor(Color.WHITE)
             background = rounded(ink, 14)
-            setOnClickListener { handle(input.text.toString()); hideKeyboard() }
+            setOnClickListener { handle(input.text.toString(), false); hideKeyboard() }
         }
         row.addView(find, LinearLayout.LayoutParams(dp(84), dp(56)).apply { leftMargin = dp(8) })
         root.addView(row, lp(16))
@@ -144,7 +161,7 @@ class MainActivity : Activity() {
             isAllCaps = false
             background = rounded(Color.parseColor("#1F9D55"), 20)
             visibility = View.GONE
-            setOnClickListener { target?.let { call(it) } }
+            setOnClickListener { awaitingConfirm = false; target?.let { call(it) } }
         }
         root.addView(callButton, lp(14, dp(76)))
 
@@ -226,8 +243,12 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_SPEECH) return
         val results = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
+        if (requestCode == REQ_CONFIRM) {
+            onConfirmAnswer(if (resultCode == RESULT_OK) results else emptyList())
+            return
+        }
+        if (requestCode != REQ_SPEECH) return
         if (resultCode != RESULT_OK || results.isEmpty()) {
             status.text = "잘 못 들었어요. 다시 눌러 말해 주세요."
             return
@@ -237,12 +258,13 @@ class MainActivity : Activity() {
             ?: results.firstOrNull { Parser.matchContacts(it, contacts).isNotEmpty() }
             ?: results[0]
         input.setText(best)
-        handle(best)
+        handle(best, true)
     }
 
     // ───────── 결과 처리 ─────────
 
-    private fun handle(raw: String) {
+    private fun handle(raw: String, voice: Boolean) {
+        awaitingConfirm = false
         val text = raw.trim()
         altBox.removeAllViews()
         if (text.isEmpty()) return
@@ -250,7 +272,7 @@ class MainActivity : Activity() {
         val num = Parser.parseNumber(text)
         if (num.isNotEmpty()) {
             val who = contacts.firstOrNull { Parser.digitsOnly(it.number) == num }?.name
-            show(num, who)
+            show(num, who, voice)
             return
         }
 
@@ -264,7 +286,7 @@ class MainActivity : Activity() {
             return
         }
         val first = found[0]
-        show(Parser.digitsOnly(first.number), first.name)
+        show(Parser.digitsOnly(first.number), first.name, voice)
         for (c in found.drop(1).take(3)) {
             altBox.addView(Button(this).apply {
                 this.text = "${c.name}  ${Parser.format(c.number)}"
@@ -274,7 +296,7 @@ class MainActivity : Activity() {
                 background = rounded(Color.parseColor("#FFE3D8"), 14)
                 setOnClickListener {
                     altBox.removeAllViews()
-                    show(Parser.digitsOnly(c.number), c.name)
+                    show(Parser.digitsOnly(c.number), c.name, true)
                 }
             }, lp(8, dp(56)))
         }
@@ -287,16 +309,83 @@ class MainActivity : Activity() {
         callButton.visibility = View.GONE
     }
 
-    private fun show(num: String, name: String?) {
+    private fun show(num: String, name: String?, voice: Boolean) {
         target = num
         numberView.text = Parser.format(num)
         whoView.text = name ?: "저장되지 않은 번호"
         callButton.text = if (name != null) "📞  ${name}에게 전화" else "📞  이 번호로 전화"
         callButton.visibility = View.VISIBLE
-        status.text = "번호가 맞는지 확인하고 아래 버튼을 누르세요"
         val spoken = Parser.format(num).split("-").joinToString(", ") { it.toCharArray().joinToString(" ") }
-        tts?.speak("${name ?: ""} $spoken", TextToSpeech.QUEUE_FLUSH, null, "num")
+        if (voice) {
+            awaitingConfirm = true
+            confirmTries = 0
+            status.text = "“네” 하면 전화를 걸어요"
+            ask("${name ?: ""} $spoken. 전화할까요?")
+        } else {
+            status.text = "번호가 맞는지 확인하고 아래 버튼을 누르세요"
+            tts?.speak("${name ?: ""} $spoken", TextToSpeech.QUEUE_FLUSH, null, "num")
+        }
     }
+
+    // ───────── 음성으로 "네" 하면 전화 ─────────
+
+    private fun ask(sentence: String) {
+        if (ttsReady && tts != null) {
+            tts?.speak(sentence, TextToSpeech.QUEUE_FLUSH, null, ASK)
+        } else {
+            listenConfirm()
+        }
+    }
+
+    private fun listenConfirm() {
+        if (!awaitingConfirm) return
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "전화할까요? “네” 또는 “아니요”")
+        }
+        try {
+            startActivityForResult(intent, REQ_CONFIRM)
+        } catch (e: ActivityNotFoundException) {
+            awaitingConfirm = false
+            status.text = "아래 버튼을 눌러 전화하세요"
+        }
+    }
+
+    private fun onConfirmAnswer(answers: List<String>) {
+        if (!awaitingConfirm) return
+        val said = answers.map { it.replace(Regex("[\\s.!?,]"), "").lowercase() }
+        when {
+            said.any { isNo(it) } -> {
+                awaitingConfirm = false
+                status.text = "취소했어요. 다시 말하려면 마이크를 누르세요"
+                tts?.speak("취소했어요", TextToSpeech.QUEUE_FLUSH, null, "cancel")
+            }
+            said.any { isYes(it) } -> {
+                awaitingConfirm = false
+                status.text = "전화를 겁니다"
+                target?.let { call(it) }
+            }
+            confirmTries < 1 -> {
+                confirmTries++
+                status.text = "“네” 또는 “아니요”로 말씀해 주세요"
+                ask("네 또는 아니요로 말씀해 주세요")
+            }
+            else -> {
+                awaitingConfirm = false
+                status.text = "아래 버튼을 눌러 전화하세요"
+            }
+        }
+    }
+
+    private fun isNo(s: String): Boolean =
+        s == "노" || listOf("아니", "아뇨", "취소", "그만", "싫어", "안돼", "안걸어", "하지마", "잠깐", "no").any { s.contains(it) }
+
+    private fun isYes(s: String): Boolean =
+        s in setOf("네", "내", "예", "응", "어", "엉", "넵", "넹", "옙", "ㅇㅇ", "ok", "okay", "yes", "오케이") ||
+            listOf("네", "예", "응", "넵").any { s.startsWith(it) } ||
+            listOf("걸어", "전화해", "그래", "좋아", "맞아", "부탁", "해줘", "해주세요").any { s.contains(it) }
 
     private fun call(num: String) {
         val uri = Uri.parse("tel:" + Uri.encode(num))
@@ -312,5 +401,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_SPEECH = 1
         private const val REQ_PERMS = 2
+        private const val REQ_CONFIRM = 3
+        private const val ASK = "ask"
     }
 }

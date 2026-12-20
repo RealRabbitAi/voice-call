@@ -11,8 +11,20 @@ android {
         applicationId = "com.example.voicecall"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+    }
+
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("voicecall.keystore")
+            storePassword = "voicecall"
+            keyAlias = "voicecall"
+            keyPassword = "voicecall"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("fixed") }
     }
 
     compileOptions {
