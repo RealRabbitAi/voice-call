@@ -11,6 +11,9 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.provider.ContactsContract
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
@@ -39,6 +42,10 @@ class MainActivity : Activity() {
     private lateinit var whoView: TextView
     private lateinit var callButton: Button
     private lateinit var altBox: LinearLayout
+    private lateinit var bookTitle: TextView
+    private lateinit var permButton: Button
+    private lateinit var bookBox: LinearLayout
+    private lateinit var scroll: ScrollView
 
     private var target: String? = null
     private var contacts: List<Parser.Contact> = emptyList()
@@ -72,6 +79,12 @@ class MainActivity : Activity() {
             }
         }
         askPermissions()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (contacts.isEmpty() && granted(Manifest.permission.READ_CONTACTS)) loadContacts()
+        renderBook()
     }
 
     override fun onDestroy() {
@@ -135,6 +148,11 @@ class MainActivity : Activity() {
             background = rounded(Color.WHITE, 14, Color.parseColor("#F1CFC2"))
             setPadding(dp(14), dp(12), dp(14), dp(12))
             setOnEditorActionListener { _, _, _ -> handle(input.text.toString(), false); hideKeyboard(); true }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) { renderBook() }
+            })
         }
         row.addView(input, LinearLayout.LayoutParams(0, dp(56), 1f))
         val find = Button(this).apply {
@@ -168,11 +186,32 @@ class MainActivity : Activity() {
         altBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(altBox, lp(10))
 
-        return ScrollView(this).apply {
+        bookTitle = text(20f, bold = true).apply {
+            gravity = Gravity.START
+            this.text = "내 전화번호부"
+        }
+        root.addView(bookTitle, lp(32))
+
+        permButton = Button(this).apply {
+            this.text = "연락처 권한 허용하기"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextColor(Color.WHITE)
+            background = rounded(ink, 14)
+            visibility = View.GONE
+            setOnClickListener { requestContactsAgain() }
+        }
+        root.addView(permButton, lp(10, dp(56)))
+
+        bookBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(bookBox, lp(6))
+
+        scroll = ScrollView(this).apply {
             setBackgroundColor(bg)
             isFillViewport = true
             addView(root)
         }
+        return scroll
     }
 
     private fun hideKeyboard() {
@@ -221,7 +260,74 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             // 연락처를 못 읽어도 번호로 거는 기능은 그대로 씁니다.
         }
+        val seen = HashSet<String>()
         contacts = list
+            .filter { seen.add(it.name + "|" + Parser.digitsOnly(it.number)) }
+            .sortedWith(compareBy(java.text.Collator.getInstance(Locale.KOREAN)) { it.name })
+        renderBook()
+    }
+
+    private fun requestContactsAgain() {
+        if (Build.VERSION.SDK_INT >= 23 && shouldShowRequestPermissionRationale(Manifest.permission.READ_CONTACTS)) {
+            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), REQ_PERMS)
+        } else if (Build.VERSION.SDK_INT >= 23 && !granted(Manifest.permission.READ_CONTACTS)) {
+            // "다시 묻지 않음" 상태면 앱 설정 화면으로 보냅니다.
+            try {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+                requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), REQ_PERMS)
+            }
+        }
+    }
+
+    /** 전화번호부 목록. 입력칸에 글자를 넣으면 이름·번호로 걸러 보여 줍니다. */
+    private fun renderBook() {
+        if (!::bookBox.isInitialized) return
+        bookBox.removeAllViews()
+        if (!granted(Manifest.permission.READ_CONTACTS)) {
+            bookTitle.text = "내 전화번호부"
+            permButton.visibility = View.VISIBLE
+            bookBox.addView(text(15f, color = Color.parseColor("#6B5A54")).apply {
+                gravity = Gravity.START
+                this.text = "연락처 권한을 허용하면 휴대폰 전화번호부를 불러와요."
+            }, lp(6))
+            return
+        }
+        permButton.visibility = View.GONE
+        val q = input.text.toString().trim()
+        val qDigits = Parser.digitsOnly(q)
+        val qName = q.replace(Regex("\\s+"), "").lowercase()
+        val shown = if (q.isEmpty()) contacts else contacts.filter {
+            (qName.isNotEmpty() && it.name.replace(Regex("\\s+"), "").lowercase().contains(qName)) ||
+                (qDigits.length >= 2 && Parser.digitsOnly(it.number).contains(qDigits))
+        }
+        bookTitle.text = if (q.isEmpty()) "내 전화번호부 (${contacts.size}명)" else "검색 결과 (${shown.size}명)"
+        if (contacts.isEmpty()) {
+            bookBox.addView(text(15f).apply { gravity = Gravity.START; this.text = "저장된 연락처가 없어요." }, lp(6))
+            return
+        }
+        val limit = 300
+        for (c in shown.take(limit)) {
+            bookBox.addView(Button(this).apply {
+                this.text = "${c.name}   ${Parser.format(c.number)}"
+                isAllCaps = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setTextColor(ink)
+                setPadding(dp(16), 0, dp(16), 0)
+                background = rounded(Color.WHITE, 12, Color.parseColor("#F1CFC2"))
+                setOnClickListener {
+                    altBox.removeAllViews()
+                    show(Parser.digitsOnly(c.number), c.name, false)
+                    scroll.smoothScrollTo(0, numberView.top - dp(20))
+                }
+            }, lp(6, dp(56)))
+        }
+        if (shown.size > limit) {
+            bookBox.addView(text(14f).apply {
+                this.text = "${shown.size - limit}명 더 있어요. 이름을 입력해서 찾아보세요."
+            }, lp(8))
+        }
     }
 
     // ───────── 음성 인식 ─────────
