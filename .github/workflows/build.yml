@@ -27,19 +27,23 @@ jobs:
         run: gradle assembleDebug --no-daemon
 
       - name: Rename
-        run: cp app/build/outputs/apk/debug/app-debug.apk VoiceCall.apk
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk VoiceCall.apk
+          cp govalert/build/outputs/apk/debug/govalert-debug.apk GovAlert.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: VoiceCall
-          path: VoiceCall.apk
+          name: apks
+          path: |
+            VoiceCall.apk
+            GovAlert.apk
 
       - name: Publish download
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest VoiceCall.apk \
+          gh release create latest VoiceCall.apk GovAlert.apk \
             --target "$GITHUB_SHA" \
-            --title "음성 전화 앱" \
-            --notes "아래 VoiceCall.apk를 눌러 내려받은 뒤 설치하세요."
+            --title "음성 전화 · 관공서 알림 앱" \
+            --notes "VoiceCall.apk = 음성 전화, GovAlert.apk = 카카오톡 관공서 알림. 눌러서 내려받은 뒤 설치하세요."
